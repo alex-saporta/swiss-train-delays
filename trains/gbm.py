@@ -2,19 +2,22 @@
 
     uv run python -m trains.gbm 2026-06                       # every fold and horizon
     uv run python -m trains.gbm 2026-06 --horizons 1 --losses l2 --max-folds 1   # to measure the time
+    uv run python -m trains.gbm 2026-06 --target level        # the first version, which predicts y itself
 
 Rules (study notes, 9 November 2026):
 - Features known at the actual departure from k, on the trip only: delays at k (arrival, departure,
   their difference), change over the last 1 and 3 stops, maximum so far, delay at the origin, rank
   of k, planned stops to the terminus, planned travel time from k to the target, planned hour at the
   target, day of week, and the categories line, operator, product, stop k, target stop, direction.
+- Target (amended 9 November 2026): the offset y - departure delay at k; the forecast adds that delay
+  back. Predicting y itself ("level") missed large delays.
 - One model per horizon and loss: L2 (G1-mean), quantiles 0.5 (G1-median), 0.1 and 0.9.
 - One validation week between training and test, purged at both boundaries. The number of trees is
   chosen by early stopping on it, then the model is refit on training + validation weeks.
 - Fixed settings: num_leaves 63, learning_rate 0.05, min_data_in_leaf 200, feature_fraction 0.8,
   at most 2000 trees, early stopping after 50 rounds without gain.
 
-One JSON file per fold and horizon in results/gbm/<month>/; a file already written is skipped.
+One JSON file per fold and horizon in results/gbm/<month>/<target>/; a file already written is skipped.
 """
 
 import argparse
@@ -42,6 +45,17 @@ NUMERIC = ["arr_delay_k", "dep_delay_k", "dwell_excess", "change_1", "change_3",
            "origin_seq", "stops_to_terminus", "stops_ahead", "planned_minutes", "target_hour", "weekday"]
 CATEGORICAL = ["line", "operator", "product", "stop_k", "target_stop", "direction"]
 FEATURES = NUMERIC + CATEGORICAL
+TARGETS = ("offset", "level")
+
+
+def to_target(frame: pd.DataFrame, target: str) -> pd.DataFrame:
+    """Training rows with y replaced by what the model learns."""
+    return frame.assign(y=frame["y"] - frame["dep_delay_k"]) if target == "offset" else frame
+
+
+def from_target(prediction: np.ndarray, frame: pd.DataFrame, target: str) -> np.ndarray:
+    """Forecast of y from the model output; uses only the departure delay at k."""
+    return prediction + frame["dep_delay_k"].to_numpy() if target == "offset" else prediction
 
 
 def stop_features(stops: pd.DataFrame) -> pd.DataFrame:
@@ -147,39 +161,41 @@ def load_sets(fold: Fold, cache: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.D
     return train, valid, test, counts
 
 
-def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspect: bool = False) -> None:
+def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspect: bool = False,
+             target: str = "offset") -> None:
     sets = None
     for h in horizons:
-        target = folder / f"{fold.test_week.date().isoformat()}_h{h}{'_no-suspect' if drop_suspect else ''}.json"
-        if target.exists():
-            print("done already:", target.name)
+        path = folder / f"{fold.test_week.date().isoformat()}_h{h}{'_no-suspect' if drop_suspect else ''}.json"
+        if path.exists():
+            print("done already:", path.name)
             continue
         start = time.perf_counter()
         if sets is None:
             train, valid, test, counts = load_sets(fold, cache)
             sets = [build(x, drop_suspect) for x in (train, valid, test)]
         train, valid, test = (x[x["h"] == h] for x in sets)
+        train, valid = to_target(train, target), to_target(valid, target)   # test keeps the true y
         stop_train, stop_valid = encode([train, valid], reference=train)       # for early stopping
         refit = pd.concat([train, valid], ignore_index=True)
         refit_enc, test_enc = encode([refit, test], reference=refit)           # for the final model
         predictions, models = {}, {}
         for loss in losses:
             model, info = train_one(stop_train, stop_valid, refit_enc, loss)
-            predictions[loss] = model.predict(test_enc[FEATURES])
+            predictions[loss] = from_target(model.predict(test_enc[FEATURES]), test, target)
             info["importance_gain"] = dict(zip(FEATURES, map(float, model.feature_importance("gain"))))
             models[loss] = info
             print(f"  h={h} {loss}: trees {info['trees']}, {info['early_stopping_seconds']} + {info['refit_seconds']} s", flush=True)
-        result = {"test_week": fold.test_week.date().isoformat(), "h": h,
+        result = {"test_week": fold.test_week.date().isoformat(), "h": h, "target": target,
                   "train_weeks": [w.date().isoformat() for w in fold.train_weeks],
                   "validation_weeks": [w.date().isoformat() for w in fold.validation_weeks],
                   "drop_suspect": drop_suspect, "counts": {**counts, "train_rows": len(train), "validation_rows": len(valid),
                                                            "refit_rows": len(refit), "test_rows": len(test)},
                   "models": models, "scores": score(test["y"].to_numpy(), predictions),
                   "seconds": round(time.perf_counter() - start, 1)}
-        partial = target.with_suffix(".json.part")
+        partial = path.with_suffix(".json.part")
         partial.write_text(json.dumps(result, indent=1), encoding="utf-8")
-        partial.replace(target)
-        print(target.name, f"{result['seconds']} s", {k: v for k, v in result["scores"].items() if k != "n"}, flush=True)
+        partial.replace(path)
+        print(path.name, f"{result['seconds']} s", {k: v for k, v in result["scores"].items() if k != "n"}, flush=True)
 
 
 def main() -> None:
@@ -189,15 +205,16 @@ def main() -> None:
     parser.add_argument("--losses", nargs="*", default=list(LOSSES))
     parser.add_argument("--max-folds", type=int, default=None)
     parser.add_argument("--no-suspect", action="store_true", help="the variant without suspect early times")
-    parser.add_argument("--out", default=None, help="results folder (default results/gbm/<month>)")
+    parser.add_argument("--target", choices=TARGETS, default="offset")
+    parser.add_argument("--out", default=None, help="results folder (default results/gbm/<month>/<target>)")
     args = parser.parse_args()
     start = time.perf_counter()
     days = [pd.Timestamp(p.stem) for p in sorted((STOPS / args.month).glob("????-??-??.parquet"))]
-    folder = Path(args.out) if args.out else RESULTS / args.month
+    folder = Path(args.out) if args.out else RESULTS / args.month / args.target
     folder.mkdir(parents=True, exist_ok=True)
     cache = {}
     for fold in folds(days, validation_weeks=1)[: args.max_folds]:
-        run_fold(fold, cache, args.horizons, args.losses, folder, args.no_suspect)
+        run_fold(fold, cache, args.horizons, args.losses, folder, args.no_suspect, args.target)
     print("seconds", round(time.perf_counter() - start, 1))
 
 

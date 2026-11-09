@@ -1,10 +1,13 @@
 """G1: features known at k only, category encoding, scores, and one small training."""
 
+import json
+
 import numpy as np
 import pandas as pd
 
 from tests.test_baselines import line_trip, prepared
-from trains.gbm import CATEGORICAL, FEATURES, build, encode, score, train_one
+from trains.gbm import CATEGORICAL, FEATURES, build, encode, from_target, run_fold, score, to_target, train_one
+from trains.split import Fold
 
 
 def features_of(delays):
@@ -69,3 +72,27 @@ def test_small_training_learns_and_reports_trees():
     model, info = train_one(train_e, valid_e, refit_e, "l2")
     error = np.abs(model.predict(test_e[FEATURES]) - test["y"]).mean()
     assert error < 8 and 1 <= info["trees"] <= 2000 and model.num_trees() == info["trees"]
+
+
+def test_offset_target_round_trip_uses_departure_delay_only():
+    f = features_of([10, 20, 40, 80, 160, 320]).reset_index()
+    learned = to_target(f, "offset")
+    assert (learned["y"] == f["y"] - f["dep_delay_k"]).all() and (f["y"] != learned["y"]).any()
+    assert np.allclose(from_target(learned["y"].to_numpy(), f.drop(columns="y"), "offset"), f["y"])  # no y needed
+    assert to_target(f, "level")["y"].equals(f["y"])
+
+
+def test_run_fold_writes_the_chosen_target(tmp_path):
+    weeks = [pd.Timestamp("2026-06-01") + pd.Timedelta(weeks=i) for i in range(3)]
+    fold = Fold(test_week=weeks[2], train_weeks=(weeks[0],), validation_weeks=(weeks[1],))
+    cache = {}
+    for d in fold.train_days + fold.validation_days + fold.test_days:
+        day = d.date().isoformat()
+        cache[d] = prepared(sum((line_trip(f"t{i}", [i, 40 + i, 80 + i, 120 + i], start=f"{day} 0{i}:00", day=day)
+                                 for i in range(1, 8)), []))[0]
+    for target in ("offset", "level"):
+        folder = tmp_path / target
+        folder.mkdir()
+        run_fold(fold, cache, ["1"], ["l2"], folder, target=target)
+        result = json.loads((folder / "2026-06-15_h1.json").read_text(encoding="utf-8"))
+        assert result["target"] == target and result["scores"]["n"] > 0
