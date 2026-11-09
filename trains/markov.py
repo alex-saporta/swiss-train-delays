@@ -29,6 +29,7 @@ from trains.baselines import day_path, make_pairs, prepare
 from trains.delays import TRIP, compute
 from trains.ingest import STOPS
 from trains.split import Fold, folds, purge
+from trains.strata import save
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "results" / "markov"
@@ -215,7 +216,7 @@ def score(predicted: pd.DataFrame) -> dict:
     return scores
 
 
-def run_fold(fold: Fold, cache: dict, drop_suspect: bool) -> dict:
+def run_fold(fold: Fold, cache: dict, drop_suspect: bool, save_to: Path | None = None) -> dict:
     start = time.perf_counter()
 
     def load(days):
@@ -231,6 +232,8 @@ def run_fold(fold: Fold, cache: dict, drop_suspect: bool) -> dict:
     pairs, pair_counts = make_pairs(test, drop_suspect)
     out, probs = forecast(test, pairs, model)
     out = out.assign(**point_forecasts(probs, model))
+    if save_to is not None:
+        save(out, [*MODELS, "M1-q10", "M1-q90"], save_to)
     return {
         "test_week": fold.test_week.date().isoformat(),
         "train_weeks": [w.date().isoformat() for w in fold.train_weeks],
@@ -258,7 +261,9 @@ def main() -> None:
             if target.exists():
                 print("done already:", target.name)
                 continue
-            result = run_fold(fold, cache, drop_suspect)
+            week = fold.test_week.date().isoformat()
+            save_to = None if drop_suspect else ROOT / "results" / "predictions" / args.month / "markov" / f"{week}.parquet"
+            result = run_fold(fold, cache, drop_suspect, save_to)
             partial = target.with_suffix(".json.part")
             partial.write_text(json.dumps(result, indent=1), encoding="utf-8")
             partial.replace(target)

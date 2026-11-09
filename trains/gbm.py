@@ -33,6 +33,7 @@ from trains.baselines import HORIZONS, day_path, make_pairs, prepare
 from trains.delays import TRIP, compute
 from trains.ingest import STOPS
 from trains.split import Fold, folds, purge
+from trains.strata import save
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "results" / "gbm"
@@ -161,8 +162,17 @@ def load_sets(fold: Fold, cache: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.D
     return train, valid, test, counts
 
 
+def save_predictions(test: pd.DataFrame, predictions: dict, target: str, path: Path) -> None:
+    """Per-pair G1 forecasts for the strata; the interval bounds are the sorted quantiles, as in `score`."""
+    name = "G1" if target == "offset" else "G1-level"
+    q = np.sort(np.column_stack([predictions["q10"], predictions["q50"], predictions["q90"]]), axis=1)
+    frame = test.rename(columns={"dep_delay_k": "dep_delay_s"}).assign(
+        **{f"{name}-mean": predictions["l2"], f"{name}-median": predictions["q50"], f"{name}-q10": q[:, 0], f"{name}-q90": q[:, 2]})
+    save(frame, [f"{name}-mean", f"{name}-median", f"{name}-q10", f"{name}-q90"], path)
+
+
 def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspect: bool = False,
-             target: str = "offset") -> None:
+             target: str = "offset", save_dir: Path | None = None) -> None:
     sets = None
     for h in horizons:
         path = folder / f"{fold.test_week.date().isoformat()}_h{h}{'_no-suspect' if drop_suspect else ''}.json"
@@ -185,6 +195,8 @@ def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspe
             info["importance_gain"] = dict(zip(FEATURES, map(float, model.feature_importance("gain"))))
             models[loss] = info
             print(f"  h={h} {loss}: trees {info['trees']}, {info['early_stopping_seconds']} + {info['refit_seconds']} s", flush=True)
+        if save_dir is not None and not drop_suspect and set(LOSSES) <= predictions.keys():
+            save_predictions(test, predictions, target, save_dir / f"{fold.test_week.date().isoformat()}_h{h}.parquet")
         result = {"test_week": fold.test_week.date().isoformat(), "h": h, "target": target,
                   "train_weeks": [w.date().isoformat() for w in fold.train_weeks],
                   "validation_weeks": [w.date().isoformat() for w in fold.validation_weeks],
@@ -214,7 +226,8 @@ def main() -> None:
     folder.mkdir(parents=True, exist_ok=True)
     cache = {}
     for fold in folds(days, validation_weeks=1)[: args.max_folds]:
-        run_fold(fold, cache, args.horizons, args.losses, folder, args.no_suspect, args.target)
+        run_fold(fold, cache, args.horizons, args.losses, folder, args.no_suspect, args.target,
+                 ROOT / "results" / "predictions" / args.month / f"gbm-{args.target}")
     print("seconds", round(time.perf_counter() - start, 1))
 
 

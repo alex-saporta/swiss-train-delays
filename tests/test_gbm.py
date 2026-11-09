@@ -93,6 +93,10 @@ def test_run_fold_writes_the_chosen_target(tmp_path):
     for target in ("offset", "level"):
         folder = tmp_path / target
         folder.mkdir()
-        run_fold(fold, cache, ["1"], ["l2"], folder, target=target)
+        run_fold(fold, cache, ["1"], ["l2", "q10", "q50", "q90"], folder, target=target, save_dir=folder / "pred")
         result = json.loads((folder / "2026-06-15_h1.json").read_text(encoding="utf-8"))
         assert result["target"] == target and result["scores"]["n"] > 0
+        saved = pd.read_parquet(folder / "pred" / "2026-06-15_h1.parquet")
+        name = "G1" if target == "offset" else "G1-level"
+        assert len(saved) == result["scores"]["n"] and (saved[f"{name}-q10"] <= saved[f"{name}-q90"]).all()
+        assert np.allclose(saved[f"{name}-mean"] - saved["y"], 0, atol=1e3) and saved["dep_delay_s"].notna().all()

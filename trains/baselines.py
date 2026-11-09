@@ -36,6 +36,7 @@ import pandas as pd
 from trains.delays import TRIP, compute
 from trains.ingest import STOPS
 from trains.split import Fold, folds, purge
+from trains.strata import save
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "results" / "baselines"
@@ -172,7 +173,7 @@ def day_path(day: pd.Timestamp) -> Path:
     return STOPS / day.strftime("%Y-%m") / f"{day.date().isoformat()}.parquet"
 
 
-def run_fold(fold: Fold, cache: dict, drop_suspect: bool) -> dict:
+def run_fold(fold: Fold, cache: dict, drop_suspect: bool, save_to: Path | None = None) -> dict:
     start = time.perf_counter()
     counts = {}
 
@@ -192,7 +193,10 @@ def run_fold(fold: Fold, cache: dict, drop_suspect: bool) -> dict:
     tables = fit_p1(train, drop_suspect)
     p2_tables = fit_p2(train, drop_suspect)
     pairs, pair_counts = make_pairs(test, drop_suspect)
-    scores = score(predict(pairs, tables, p2_tables))
+    predicted = predict(pairs, tables, p2_tables)
+    if save_to is not None:
+        save(predicted, list(MODELS), save_to)
+    scores = score(predicted)
     return {
         "test_week": fold.test_week.date().isoformat(),
         "train_weeks": [w.date().isoformat() for w in fold.train_weeks],
@@ -220,7 +224,9 @@ def main() -> None:
             if target.exists():
                 print("done already:", target.name)
                 continue
-            result = run_fold(fold, cache, drop_suspect)
+            week = fold.test_week.date().isoformat()
+            save_to = None if drop_suspect else ROOT / "results" / "predictions" / args.month / "baselines" / f"{week}.parquet"
+            result = run_fold(fold, cache, drop_suspect, save_to)
             partial = target.with_suffix(".json.part")
             partial.write_text(json.dumps(result, indent=1), encoding="utf-8")
             partial.replace(target)
