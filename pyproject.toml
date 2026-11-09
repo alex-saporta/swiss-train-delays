@@ -5,6 +5,7 @@ description = "Study: how well can a train's delay at later stops be predicted f
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "lightgbm>=4.7.0",
+    "matplotlib>=3.11.2",
     "numpy>=2.5.4",
     "pandas>=3.1.0",
     "pyarrow>=26.0.0",
