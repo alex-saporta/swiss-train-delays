@@ -1,0 +1,71 @@
+"""G1: features known at k only, category encoding, scores, and one small training."""
+
+import numpy as np
+import pandas as pd
+
+from tests.test_baselines import line_trip, prepared
+from trains.gbm import CATEGORICAL, FEATURES, build, encode, score, train_one
+
+
+def features_of(delays):
+    s, _ = prepared(line_trip("t", delays))
+    return build(s).set_index(["origin_seq", "h"])
+
+
+def test_features_never_depend_on_stops_after_k():
+    a = features_of([10, 20, 40, 80, 160, 320])
+    b = features_of([10, 20, 40, 9000, 9000, 9000])
+    known = [c for c in FEATURES if c != "origin_seq"]  # origin_seq is the index here
+    for k in (0, 1, 2):
+        pd.testing.assert_frame_equal(a.loc[k, known], b.loc[k, known])
+    assert not a.loc[2, "y"].equals(b.loc[2, "y"])  # the targets do differ
+
+
+def test_feature_values():
+    f = features_of([10, 20, 40, 80, 160, 320])
+    row = f.loc[(3, "1")]
+    assert row.arr_delay_k == 80 and row.dep_delay_k == 80 and row.dwell_excess == 0
+    assert row.change_1 == 40 and row.change_3 == 70 and row.max_so_far == 80 and row.origin_delay == 10
+    assert row.stops_to_terminus == 2 and row.stops_ahead == 1 and row.planned_minutes == 10
+    origin = f.loc[(0, "terminus")]
+    assert np.isnan(origin.arr_delay_k) and origin.dep_delay_k == 10 and np.isnan(origin.change_1)
+    assert origin.stops_ahead == 5 and origin.planned_minutes == 50
+
+
+def test_unseen_category_becomes_missing():
+    train = pd.DataFrame({c: ["a", "b"] for c in CATEGORICAL})
+    test = pd.DataFrame({c: ["b", "z"] for c in CATEGORICAL})
+    _, t = encode([train, test], reference=train)
+    assert t["line"].isna().tolist() == [False, True]
+    assert list(t["line"].cat.categories) == ["a", "b"]
+
+
+def test_interval_score_sorts_crossed_quantiles():
+    y = np.array([0.0, 10.0, 100.0])
+    p = {"l2": np.array([0.0, 10.0, 50.0]), "q50": np.array([0.0, 10.0, 90.0]),
+         "q10": np.array([-5.0, 20.0, 80.0]), "q90": np.array([5.0, 5.0, 95.0])}  # row 1 crossed
+    s = score(y, p)
+    assert s["interval_80"]["quantiles_crossed_share"] == 1 / 3
+    assert s["interval_80"]["coverage"] == 2 / 3  # row 1 sorted to [5, 20] contains 10; row 2 misses 100
+    assert s["G1-mean"]["mae"] == 50 / 3
+
+
+def synthetic(n, seed):
+    rng = np.random.default_rng(seed)
+    x = rng.normal(60, 60, n)
+    frame = pd.DataFrame({c: 0.0 for c in FEATURES if c not in CATEGORICAL}, index=range(n))
+    frame["arr_delay_k"] = x
+    for c in CATEGORICAL:
+        frame[c] = rng.choice(["a", "b", "c"], n)
+    frame["y"] = 0.5 * x + rng.normal(0, 5, n)
+    return frame
+
+
+def test_small_training_learns_and_reports_trees():
+    train, valid, test = synthetic(4000, 0), synthetic(1000, 1), synthetic(1000, 2)
+    train_e, valid_e = encode([train, valid], reference=train)
+    refit = pd.concat([train, valid], ignore_index=True)
+    refit_e, test_e = encode([refit, test], reference=refit)
+    model, info = train_one(train_e, valid_e, refit_e, "l2")
+    error = np.abs(model.predict(test_e[FEATURES]) - test["y"]).mean()
+    assert error < 8 and 1 <= info["trees"] <= 2000 and model.num_trees() == info["trees"]

@@ -4,6 +4,7 @@ version = "0.0.0"
 description = "Study: how well can a train's delay at later stops be predicted from its delay so far, and where do delays start and spread in the Swiss network?"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "lightgbm>=4.7.0",
     "numpy>=2.5.4",
     "pandas>=3.1.0",
     "pyarrow>=26.0.0",
