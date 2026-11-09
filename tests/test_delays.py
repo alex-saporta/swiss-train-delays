@@ -208,14 +208,17 @@ def test_trip_in_time_order_has_no_conflict():
     assert not out.order_conflict.any() and counts["trips_order_conflict"] == 0
 
 
-def test_joined_trains_are_flagged_as_a_long_backward_step():
-    # Two branches under one trip number (Interlaken-Liestal, then Chur-Zurich, joined at Basel).
-    out, counts = run(stop("I", dep="2026-06-10 16:59", dep_real=None, dep_status="UNBEKANNT"),
-                      stop("L", arr="2026-06-10 18:49", arr_real=None, arr_status="UNBEKANNT"),
-                      stop("C", dep="2026-06-10 16:37", dep_real="2026-06-10 16:39:09"),
-                      stop("Z", arr="2026-06-10 17:53", arr_real="2026-06-10 17:55:26"),
-                      stop("S", arr="2026-06-10 18:58", arr_real="2026-06-10 18:59:02"))
-    assert out.backward_min.iloc[0] == 132 and counts["trips_backward_30min"] == 1
+def test_cancelled_block_at_end_is_flagged_as_a_long_backward_step():
+    # Like an IC5 in June 2026: run Biel-Yverdon-Morges-Geneva, with the skipped stops Renens and
+    # Lausanne listed at the end of the trip, cancelled.
+    out, counts = run(stop("BI", dep="2026-06-10 05:18", dep_real="2026-06-10 05:18:20"),
+                      stop("YV", arr="2026-06-10 05:58", arr_real="2026-06-10 05:58:05"),
+                      stop("GE", arr="2026-06-10 06:54", arr_real="2026-06-10 06:56:21"),
+                      stop("RE", arr="2026-06-10 06:18", arr_real=None, arr_status="UNBEKANNT", cancelled=True),
+                      stop("LS", arr="2026-06-10 06:26", arr_real=None, arr_status="UNBEKANNT", cancelled=True))
+    assert out.backward_min.iloc[0] == 36 and counts["trips_backward_30min"] == 1
+    assert list(out.BPUIC) == ["BI", "YV", "GE", "RE", "LS"]
+    assert out.arr_delay_s.iloc[3:].isna().all() and counts["cancelled_stops"] == 2
 
 
 def test_trips_are_ordered_separately_and_contiguity_is_checked():

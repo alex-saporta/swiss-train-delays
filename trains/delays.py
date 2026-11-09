@@ -45,9 +45,9 @@ def drop_exact_copies(stops: pd.DataFrame) -> tuple[pd.DataFrame, int]:
 def order_stops(stops: pd.DataFrame) -> pd.DataFrame:
     """Keep the order of the file within each trip: it is the order in which the train ran.
 
-    Sorting by planned time is wrong in two cases seen in June 2026: a diverted train, whose
-    skipped stops keep their planned times, and two trains joined into one trip number, whose
-    branches would be interleaved. A trip whose planned time goes backward along the file is
+    Sorting by planned time is wrong for diverted or partly cancelled trains, seen in June 2026:
+    the stops that are not served keep their planned times, and are sometimes listed as a block
+    at the start or the end of the trip. A trip whose planned time goes backward along the file is
     flagged in `order_conflict`, with the largest backward step in minutes in `backward_min`.
     Adds `stop_seq` (0, 1, ...) and `visit` (1 for a first visit to a stop, 2 for the next)."""
     ordered = (
