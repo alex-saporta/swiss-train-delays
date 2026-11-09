@@ -16,6 +16,10 @@ Rules (study notes, 9 November 2026):
 - P1: the mean (P1-mean) or the median (P1-median) of REAL arrival delays in the training weeks, per
   line (operator, line text) x direction (planned terminus) x target stop x planned hour of arrival.
   Below 20 observations, it falls back to line x direction x stop, then stop, then all stops.
+- P2: the departure delay at k plus the training median of (arrival delay at k+h - departure delay
+  at k), per line x direction x stop k x target stop, for each horizon. Below 20 observations, it
+  falls back to stop k x target stop, then to the offset of the horizon over all pairs. It learns
+  the offset that comes from planned times rounded to the minute and from running-time margins.
 
 Each fold writes one JSON file in results/baselines/<month>/, and a fold already written is skipped,
 so an interrupted run starts again where it stopped.
@@ -42,7 +46,8 @@ LEVELS = {
     "line_direction_stop": ["line", "direction", "BPUIC"],
     "stop": ["BPUIC"],
 }
-MODELS = ("P0", "P0-arr", "P1-mean", "P1-median")
+P2_LEVELS = {"line_direction_segment": ["line", "direction", "stop_k", "BPUIC"], "segment": ["stop_k", "BPUIC"]}
+MODELS = ("P0", "P0-arr", "P2", "P1-mean", "P1-median")
 
 
 def prepare(stops: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
@@ -71,8 +76,8 @@ def make_pairs(stops: pd.DataFrame, drop_suspect: bool = False) -> tuple[pd.Data
     if drop_suspect:
         origin_ok &= ~stops["dep_suspect_early"]
         arrival_k = arrival_k.where(~stops["arr_suspect_early"])
-    origins = stops.assign(arr_delay_k=arrival_k).loc[origin_ok, [*TRIP, "stop_seq", "dep_delay_s", "arr_delay_k"]]
-    origins = origins.rename(columns={"stop_seq": "origin_seq"})
+    origins = stops.assign(arr_delay_k=arrival_k).loc[origin_ok, [*TRIP, "stop_seq", "BPUIC", "dep_delay_s", "arr_delay_k"]]
+    origins = origins.rename(columns={"stop_seq": "origin_seq", "BPUIC": "stop_k"})
     last = stops.groupby(TRIP, sort=False)["stop_seq"].max().rename("last_seq").reset_index()
     origins = origins.merge(last, on=TRIP)
     targets = stops[[*TRIP, "stop_seq", "BPUIC", "line", "direction", "hour", "arr_delay_s", "arr_suspect_early"]]
@@ -104,8 +109,19 @@ def fit_p1(train: pd.DataFrame, drop_suspect: bool = False) -> dict:
     return tables
 
 
-def predict(pairs: pd.DataFrame, tables: dict) -> pd.DataFrame:
-    """P0 and P1 for each pair; `p1_level` names the cell used. Never reads `y`."""
+def fit_p2(train: pd.DataFrame, drop_suspect: bool = False) -> dict:
+    """Median offset (target arrival delay - departure delay at k) per horizon and cell, from the
+    training pairs only."""
+    pairs, _ = make_pairs(train, drop_suspect)
+    pairs = pairs.assign(offset=pairs["y"] - pairs["dep_delay_s"])
+    tables = {name: pairs.groupby(["h", *keys])["offset"].agg(["median", "size"]).reset_index()
+              for name, keys in P2_LEVELS.items()}
+    tables["all"] = pairs.groupby("h")["offset"].agg(["median", "size"]).reset_index()
+    return tables
+
+
+def predict(pairs: pd.DataFrame, tables: dict, p2_tables: dict | None = None) -> pd.DataFrame:
+    """P0, P0-arr, P2 and P1 for each pair; `p1_level` and `p2_level` name the cells used. Never reads `y`."""
     out = pairs.copy()
     out["P0"] = out["dep_delay_s"]
     out["p0_arr_from_departure"] = out["arr_delay_k"].isna()
@@ -122,6 +138,17 @@ def predict(pairs: pd.DataFrame, tables: dict) -> pd.DataFrame:
     rest = out["P1-mean"].isna()
     out.loc[rest, "P1-mean"] = tables["all"]["mean"]
     out.loc[rest, "P1-median"] = tables["all"]["median"]
+    if p2_tables is not None:
+        offset = pd.Series(np.nan, index=out.index)
+        out["p2_level"] = "all"
+        for name, keys in P2_LEVELS.items():
+            cell = out[["h", *keys]].merge(p2_tables[name], on=["h", *keys], how="left")
+            use = (cell["size"] >= MIN_CELL).to_numpy() & offset.isna().to_numpy()
+            offset[use] = cell["median"].to_numpy()[use]
+            out.loc[use, "p2_level"] = name
+        overall = out[["h"]].merge(p2_tables["all"], on="h", how="left")["median"].to_numpy()
+        offset = offset.fillna(pd.Series(overall, index=out.index))
+        out["P2"] = out["dep_delay_s"] + offset
     return out
 
 
@@ -130,12 +157,14 @@ def score(predicted: pd.DataFrame) -> dict:
     scores = {}
     for h, group in predicted.groupby("h", sort=False):
         scores[h] = {"n": len(group)}
-        for model in MODELS:
+        for model in (m for m in MODELS if m in group):
             error = group[model] - group["y"]
             scores[h][model] = {"mae": float(error.abs().mean()), "rmse": float(np.sqrt((error ** 2).mean())),
                                 "bias": float(error.mean()), "within_60s": float((error.abs() < 60).mean())}
         scores[h]["p1_level_share"] = group["p1_level"].value_counts(normalize=True).round(6).to_dict()
         scores[h]["p0_arr_from_departure_share"] = float(group["p0_arr_from_departure"].mean())
+        if "p2_level" in group:
+            scores[h]["p2_level_share"] = group["p2_level"].value_counts(normalize=True).round(6).to_dict()
     return scores
 
 
@@ -161,8 +190,9 @@ def run_fold(fold: Fold, cache: dict, drop_suspect: bool) -> dict:
     train, test = load(fold.train_days), load(fold.test_days)
     train, test, purged = purge(train, test)
     tables = fit_p1(train, drop_suspect)
+    p2_tables = fit_p2(train, drop_suspect)
     pairs, pair_counts = make_pairs(test, drop_suspect)
-    scores = score(predict(pairs, tables))
+    scores = score(predict(pairs, tables, p2_tables))
     return {
         "test_week": fold.test_week.date().isoformat(),
         "train_weeks": [w.date().isoformat() for w in fold.train_weeks],

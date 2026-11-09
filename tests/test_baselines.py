@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 
-from trains.baselines import MIN_CELL, fit_p1, make_pairs, predict, prepare
+from trains.baselines import MIN_CELL, fit_p1, fit_p2, make_pairs, predict, prepare
 from trains.delays import compute
 
 
@@ -145,3 +145,38 @@ def test_suspect_early_variant_drops_them_from_training_and_targets():
     assert fit_p1(train)["all"]["size"] == MIN_CELL + 1 and fit_p1(train, drop_suspect=True)["all"]["size"] == MIN_CELL
     test, _ = prepared(line_trip("te", [0, -3000], day="2026-06-17", start="2026-06-17 08:00"))
     assert len(make_pairs(test)[0]) == 2 and len(make_pairs(test, drop_suspect=True)[0]) == 0
+
+
+def offset_trip(trip, dep_delays, arr_delays, stops="ABC", day="2026-06-10", start="2026-06-10 08:00", **kw):
+    """A trip with chosen departure and arrival delays at each stop (None where there is none)."""
+    t0 = pd.Timestamp(start)
+    rows = []
+    for i, (bpuic, d, a) in enumerate(zip(stops, dep_delays, arr_delays)):
+        t = t0 + pd.Timedelta(minutes=10 * i)
+        rows.append(row(trip, bpuic, day=day,
+                        arr=None if a is None else str(t), arr_real=None if a is None else str(t + pd.Timedelta(seconds=a)),
+                        dep=None if d is None else str(t), dep_real=None if d is None else str(t + pd.Timedelta(seconds=d)), **kw))
+    return rows
+
+
+def test_p2_adds_the_segment_offset_to_the_departure_delay():
+    # Training: departing A at +60 s, arriving B at +20 s: offset -40 s on A->B.
+    train, _ = prepared(sum((offset_trip(f"tr{i}", [60, 60, None], [None, 20, 30]) for i in range(MIN_CELL)), []))
+    test, _ = prepared(offset_trip("te", [200, 100, None], [None, 0, 0], day="2026-06-17", start="2026-06-17 08:00"))
+    p = predict(make_pairs(test)[0], fit_p1(train), fit_p2(train)).set_index(["origin_seq", "h"])
+    assert p.loc[(0, "1"), "P2"] == 200 - 40 and p.loc[(0, "1"), "p2_level"] == "line_direction_segment"
+    assert p.loc[(1, "1"), "P2"] == 100 + (30 - 60)   # B->C offset: arrival C +30, departure B +60
+
+
+def test_p2_falls_back_and_never_reads_the_truth():
+    train, _ = prepared(sum((offset_trip(f"tr{i}", [60, 60, None], [None, 20, 30], line="S2") for i in range(MIN_CELL)), []))
+    test, _ = prepared(offset_trip("te", [200, 100, None], [None, 0, 0], day="2026-06-17", start="2026-06-17 08:00"))
+    pairs = make_pairs(test)[0]
+    a = predict(pairs, fit_p1(train), fit_p2(train))
+    b = predict(pairs.assign(y=pairs.y + 5000), fit_p1(train), fit_p2(train))
+    assert np.allclose(a["P2"], b["P2"])
+    assert set(a.p2_level) == {"segment"}           # other line (S1 vs S2): stop k x target stop
+    few, _ = prepared(sum((offset_trip(f"tr{i}", [60, 60, None], [None, 20, 30]) for i in range(MIN_CELL - 1)), []))
+    c = predict(pairs, fit_p1(few), fit_p2(few)).set_index(["origin_seq", "h"])
+    assert c.loc[(0, "1"), "p2_level"] == "all"     # offset of horizon 1 over all pairs: median of -40 and -30
+    assert c.loc[(0, "1"), "P2"] == 200 - 35
