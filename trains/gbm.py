@@ -33,6 +33,8 @@ from trains.baselines import HORIZONS, day_path, make_pairs, prepare
 from trains.delays import TRIP, compute
 from trains.ingest import STOPS
 from trains.split import Fold, folds, purge
+from trains.neighbors import COLUMNS as NEIGHBOUR_COLUMNS
+from trains.neighbors import Graph, add
 from trains.strata import save
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +48,7 @@ NUMERIC = ["arr_delay_k", "dep_delay_k", "dwell_excess", "change_1", "change_3",
            "origin_seq", "stops_to_terminus", "stops_ahead", "planned_minutes", "target_hour", "weekday"]
 CATEGORICAL = ["line", "operator", "product", "stop_k", "target_stop", "direction"]
 FEATURES = NUMERIC + CATEGORICAL
+FEATURES_NEIGHBOURS = NUMERIC + NEIGHBOUR_COLUMNS + CATEGORICAL  # "G1 + neighbours", amendment of 10 November 2026
 TARGETS = ("offset", "level")
 
 
@@ -109,16 +112,17 @@ def encode(frames: list[pd.DataFrame], reference: pd.DataFrame) -> list[pd.DataF
     return out
 
 
-def train_one(train: pd.DataFrame, valid: pd.DataFrame, refit: pd.DataFrame, loss: str) -> tuple[lgb.Booster, dict]:
+def train_one(train: pd.DataFrame, valid: pd.DataFrame, refit: pd.DataFrame, loss: str,
+              features: list[str] = FEATURES) -> tuple[lgb.Booster, dict]:
     params = {**PARAMS, **LOSSES[loss]}
     start = time.perf_counter()
-    d_train = lgb.Dataset(train[FEATURES], train["y"], categorical_feature=CATEGORICAL, free_raw_data=False)
-    d_valid = lgb.Dataset(valid[FEATURES], valid["y"], reference=d_train)
+    d_train = lgb.Dataset(train[features], train["y"], categorical_feature=CATEGORICAL, free_raw_data=False)
+    d_valid = lgb.Dataset(valid[features], valid["y"], reference=d_train)
     first = lgb.train(params, d_train, MAX_TREES, valid_sets=[d_valid],
                       callbacks=[lgb.early_stopping(PATIENCE, verbose=False)])
     trees = first.best_iteration or MAX_TREES
     stopped = time.perf_counter()
-    d_refit = lgb.Dataset(refit[FEATURES], refit["y"], categorical_feature=CATEGORICAL)
+    d_refit = lgb.Dataset(refit[features], refit["y"], categorical_feature=CATEGORICAL)
     model = lgb.train(params, d_refit, trees)
     info = {"trees": int(trees), "early_stopping_seconds": round(stopped - start, 1),
             "refit_seconds": round(time.perf_counter() - stopped, 1),
@@ -162,9 +166,9 @@ def load_sets(fold: Fold, cache: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.D
     return train, valid, test, counts
 
 
-def save_predictions(test: pd.DataFrame, predictions: dict, target: str, path: Path) -> None:
+def save_predictions(test: pd.DataFrame, predictions: dict, target: str, path: Path, neighbours: bool = False) -> None:
     """Per-pair G1 forecasts for the strata; the interval bounds are the sorted quantiles, as in `score`."""
-    name = "G1" if target == "offset" else "G1-level"
+    name = ("G1" if target == "offset" else "G1-level") + ("+nb" if neighbours else "")
     q = np.sort(np.column_stack([predictions["q10"], predictions["q50"], predictions["q90"]]), axis=1)
     frame = test.rename(columns={"dep_delay_k": "dep_delay_s"}).assign(
         **{f"{name}-mean": predictions["l2"], f"{name}-median": predictions["q50"], f"{name}-q10": q[:, 0], f"{name}-q90": q[:, 2]})
@@ -172,7 +176,8 @@ def save_predictions(test: pd.DataFrame, predictions: dict, target: str, path: P
 
 
 def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspect: bool = False,
-             target: str = "offset", save_dir: Path | None = None) -> None:
+             target: str = "offset", save_dir: Path | None = None, neighbours: bool = False) -> None:
+    features = FEATURES_NEIGHBOURS if neighbours else FEATURES
     sets = None
     for h in horizons:
         path = folder / f"{fold.test_week.date().isoformat()}_h{h}{'_no-suspect' if drop_suspect else ''}.json"
@@ -183,6 +188,9 @@ def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspe
         if sets is None:
             train, valid, test, counts = load_sets(fold, cache)
             sets = [build(x, drop_suspect) for x in (train, valid, test)]
+            if neighbours:
+                graph = Graph(pd.concat([train, valid, test], ignore_index=True))  # planned timetable only
+                sets = [add(pairs, stops, graph) for pairs, stops in zip(sets, (train, valid, test))]
         train, valid, test = (x[x["h"] == h] for x in sets)
         train, valid = to_target(train, target), to_target(valid, target)   # test keeps the true y
         stop_train, stop_valid = encode([train, valid], reference=train)       # for early stopping
@@ -190,14 +198,14 @@ def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspe
         refit_enc, test_enc = encode([refit, test], reference=refit)           # for the final model
         predictions, models = {}, {}
         for loss in losses:
-            model, info = train_one(stop_train, stop_valid, refit_enc, loss)
-            predictions[loss] = from_target(model.predict(test_enc[FEATURES]), test, target)
-            info["importance_gain"] = dict(zip(FEATURES, map(float, model.feature_importance("gain"))))
+            model, info = train_one(stop_train, stop_valid, refit_enc, loss, features)
+            predictions[loss] = from_target(model.predict(test_enc[features]), test, target)
+            info["importance_gain"] = dict(zip(features, map(float, model.feature_importance("gain"))))
             models[loss] = info
             print(f"  h={h} {loss}: trees {info['trees']}, {info['early_stopping_seconds']} + {info['refit_seconds']} s", flush=True)
         if save_dir is not None and not drop_suspect and set(LOSSES) <= predictions.keys():
-            save_predictions(test, predictions, target, save_dir / f"{fold.test_week.date().isoformat()}_h{h}.parquet")
-        result = {"test_week": fold.test_week.date().isoformat(), "h": h, "target": target,
+            save_predictions(test, predictions, target, save_dir / f"{fold.test_week.date().isoformat()}_h{h}.parquet", neighbours)
+        result = {"test_week": fold.test_week.date().isoformat(), "h": h, "target": target, "neighbours": neighbours,
                   "train_weeks": [w.date().isoformat() for w in fold.train_weeks],
                   "validation_weeks": [w.date().isoformat() for w in fold.validation_weeks],
                   "drop_suspect": drop_suspect, "counts": {**counts, "train_rows": len(train), "validation_rows": len(valid),
@@ -218,16 +226,18 @@ def main() -> None:
     parser.add_argument("--max-folds", type=int, default=None)
     parser.add_argument("--no-suspect", action="store_true", help="the variant without suspect early times")
     parser.add_argument("--target", choices=TARGETS, default="offset")
+    parser.add_argument("--neighbours", action="store_true", help='"G1 + neighbours": add the 12 neighbour columns')
     parser.add_argument("--out", default=None, help="results folder (default results/gbm/<month>/<target>)")
     args = parser.parse_args()
     start = time.perf_counter()
     days = [pd.Timestamp(p.stem) for p in sorted((STOPS / args.month).glob("????-??-??.parquet"))]
-    folder = Path(args.out) if args.out else RESULTS / args.month / args.target
+    variant = args.target + ("-neighbours" if args.neighbours else "")
+    folder = Path(args.out) if args.out else RESULTS / args.month / variant
     folder.mkdir(parents=True, exist_ok=True)
     cache = {}
     for fold in folds(days, validation_weeks=1)[: args.max_folds]:
         run_fold(fold, cache, args.horizons, args.losses, folder, args.no_suspect, args.target,
-                 ROOT / "results" / "predictions" / args.month / f"gbm-{args.target}")
+                 ROOT / "results" / "predictions" / args.month / f"gbm-{variant}", args.neighbours)
     print("seconds", round(time.perf_counter() - start, 1))
 
 

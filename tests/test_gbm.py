@@ -100,3 +100,19 @@ def test_run_fold_writes_the_chosen_target(tmp_path):
         name = "G1" if target == "offset" else "G1-level"
         assert len(saved) == result["scores"]["n"] and (saved[f"{name}-q10"] <= saved[f"{name}-q90"]).all()
         assert np.allclose(saved[f"{name}-mean"] - saved["y"], 0, atol=1e3) and saved["dep_delay_s"].notna().all()
+
+
+def test_run_fold_with_neighbours_uses_the_12_columns(tmp_path):
+    weeks = [pd.Timestamp("2026-06-01") + pd.Timedelta(weeks=i) for i in range(3)]
+    fold = Fold(test_week=weeks[2], train_weeks=(weeks[0],), validation_weeks=(weeks[1],))
+    cache = {}
+    for d in fold.train_days + fold.validation_days + fold.test_days:
+        day = d.date().isoformat()
+        cache[d] = prepared(sum((line_trip(f"t{i}", [i, 40 + i, 80 + i, 120 + i], start=f"{day} 0{i}:00", day=day)
+                                 for i in range(1, 8)), []))[0]
+    run_fold(fold, cache, ["1"], ["l2", "q10", "q50", "q90"], tmp_path, save_dir=tmp_path / "pred", neighbours=True)
+    result = json.loads((tmp_path / "2026-06-15_h1.json").read_text(encoding="utf-8"))
+    from trains.neighbors import COLUMNS
+    assert result["neighbours"] and set(COLUMNS) <= result["models"]["l2"]["importance_gain"].keys()
+    saved = pd.read_parquet(tmp_path / "pred" / "2026-06-15_h1.parquet")
+    assert "G1+nb-median" in saved.columns and len(saved) == result["scores"]["n"]
