@@ -1,6 +1,7 @@
 """Propagation figures, from the outputs of trains.propagation.
 
-    uv run python -m trains.figures 2026-06
+    uv run python -m trains.figures 2026-06     # propagation figures of one month
+    uv run python -m trains.figures grid        # stations and H3 over the grid period (after trains.h34)
 
 Writes figures/<month>-<name>.png. Data: opentransportdata.swiss.
 """
@@ -109,10 +110,78 @@ def transitions(result, month, path):
     finish(fig, path, f"{month}, all lines pooled; cells under 0.5 % left blank.")
 
 
+def station_map(st, path):
+    """Where delay is added over the grid period: one dot per station, area = hours added."""
+    from trains.stations import latest, load_versions, locate
+    day = pd.Timestamp("2025-05-01")
+    located, _ = locate(pd.DataFrame({"BPUIC": st["BPUIC"], "BETRIEBSTAG": day}), load_versions(latest()))
+    m = st.merge(located[["BPUIC", "lon", "lat"]], on="BPUIC", how="left").dropna(subset=["lon", "lat"])
+    m = m[m["passages"] >= 1000].sort_values("added_s")
+    fig, ax = plt.subplots(figsize=(7.2, 4.8), facecolor="#fcfcfb")
+    hours = m["added_s"] / 3600
+    per = m["per_passage_s"].clip(upper=120)
+    cmap = matplotlib.colors.LinearSegmentedColormap.from_list("blue", ["#86b6ef", "#2a78d6", "#0d366b"])
+    sc = ax.scatter(m["lon"], m["lat"], s=4 + hours / hours.max() * 400, c=per, cmap=cmap, vmin=0, vmax=120,
+                    edgecolors="#fcfcfb", linewidths=0.6, alpha=0.9)
+    placed = []
+    for _, r in m.sort_values("added_s", ascending=False).head(10).iterrows():
+        if any(abs(r["lon"] - x) < 0.12 and abs(r["lat"] - y) < 0.08 for x, y in placed):
+            continue  # a neighbour is already named (Zurich Hardbruecke next to Zurich HB)
+        placed.append((r["lon"], r["lat"]))
+        ax.annotate(r["name"], (r["lon"], r["lat"]), textcoords="offset points", xytext=(6, 6), fontsize=7.5, color=INK)
+    cb = fig.colorbar(sc, ax=ax, shrink=0.7, pad=0.01)
+    cb.set_label("delay added per train passage (s, capped at 120)", fontsize=8, color=MUTED)
+    cb.ax.tick_params(labelsize=8, colors=MUTED)
+    ax.set_aspect(1 / np.cos(np.radians(46.8)))
+    ax.set_xticks([]), ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    ax.set_title("Where delay is added, November 2024 to October 2025", fontsize=11, color=INK, loc="left")
+    finish(fig, path, f"{len(m):,} stations with 1,000 passages or more; dot area = hours added (steps of 60 s or more, origin included); stations next to a named one are not named.")
+
+
+def top_stations(st, path, n=15):
+    t = st.sort_values("added_s", ascending=False).head(n).iloc[::-1]
+    fig, ax = plt.subplots(figsize=(6.4, 4.6), facecolor="#fcfcfb")
+    ax.barh(t["name"], t["added_s"] / 3600, color=SERIES[0], height=0.7)
+    for i, (_, r) in enumerate(t.iterrows()):
+        ax.text(r["added_s"] / 3600, i, f"  {r['per_passage_s']:.0f} s per passage", va="center", fontsize=7.5, color=MUTED)
+    ax.set_xlabel("hours of delay added", fontsize=9, color=INK)
+    ax.tick_params(axis="y", labelsize=8.5, colors=INK)
+    style(ax)
+    ax.grid(axis="y", visible=False)
+    ax.set_title(f"The {n} stations that add the most delay", fontsize=11, color=INK, loc="left")
+    finish(fig, path, "November 2024 to October 2025; steps of 60 s or more, origin delay included.")
+
+
+def h3_by_month(h34, path):
+    per = h34["H3"]["per_month"]
+    months = list(per)
+    y = [100 * per[m]["share_present_at_origin"] for m in months]
+    fig, ax = plt.subplots(figsize=(6.4, 3.4), facecolor="#fcfcfb")
+    ax.plot(range(len(months)), y, color=SERIES[0], linewidth=2, marker="o", markersize=5)
+    ax.axhline(50, color=MUTED, linewidth=0.8, linestyle="--")
+    ax.annotate("H3 threshold", (0, 50), textcoords="offset points", xytext=(2, 4), fontsize=8, color=MUTED)
+    ax.set_xticks(range(len(months)), [m[2:] for m in months], fontsize=8)
+    ax.set_ylabel("% of terminus delay present at origin", fontsize=9, color=INK)
+    ax.set_ylim(0, 100)
+    style(ax)
+    ax.set_title("Terminus delay already present at departure, by month", fontsize=11, color=INK, loc="left")
+    finish(fig, path, "Trips with a REAL terminus arrival 3 min late or more; sum of origin delays / sum of terminus delays.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("month", help="YYYY-MM")
+    parser.add_argument("month", help="YYYY-MM, or grid")
     args = parser.parse_args()
+    if args.month == "grid":
+        FIGURES.mkdir(exist_ok=True)
+        st = pd.read_parquet(RESULTS / "grid-stations.parquet")
+        station_map(st, FIGURES / "grid-station-map.png")
+        top_stations(st, FIGURES / "grid-top-stations.png")
+        h3_by_month(json.loads((RESULTS.parent / "h34.json").read_text(encoding="utf-8")), FIGURES / "grid-h3-by-month.png")
+        print(sorted(p.name for p in FIGURES.glob("grid-*.png")))
+        return
     result = json.loads((RESULTS / f"{args.month}.json").read_text(encoding="utf-8"))
     st = pd.read_parquet(RESULTS / f"{args.month}-stations.parquet")
     FIGURES.mkdir(exist_ok=True)

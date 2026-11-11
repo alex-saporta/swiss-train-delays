@@ -237,3 +237,9 @@ def test_degenerate_trip_has_no_measurement():
                       stop("F", arr="2026-06-10 17:51", arr_real="2026-06-10 17:51:00", arr_status="PROGNOSE"))
     assert counts["repeated_visits"] == 1
     assert counts["arr_measured"] == 0 and counts["dep_measured"] == 0
+
+
+def test_ingest_skips_macos_resource_files():
+    from trains.ingest import is_day
+    assert is_day("2024-11-19_IstDaten.csv") and is_day("2025-01-28_istdaten.csv")
+    assert not is_day("__MACOSX/._2024-11-19_IstDaten.csv") and not is_day("._x.csv") and not is_day("readme.txt")

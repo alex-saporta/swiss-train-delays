@@ -76,7 +76,8 @@ def pair_numeric(pairs: pd.DataFrame) -> np.ndarray:
 class Data:
     """One set (train, validation or test): step inputs per trip and pairs per trip."""
 
-    def __init__(self, stops: pd.DataFrame, vocab: Vocab | None = None):
+    def __init__(self, stops: pd.DataFrame, vocab: Vocab | None = None, extra=None):
+        """`extra(pairs) -> array` adds numeric pair inputs (trains.explore, amendment of 11 November 2026)."""
         stops = stops.reset_index(drop=True)
         self.x, self.starts, self.lengths = steps(stops)
         trip_id = pd.Series(np.repeat(np.arange(len(self.starts)), self.lengths))
@@ -85,6 +86,8 @@ class Data:
         self.pairs = pairs.reset_index(drop=True)
         self.vocab = vocab or Vocab(self.pairs)
         self.num = pair_numeric(self.pairs)
+        if extra is not None:
+            self.num = np.column_stack([self.num, extra(self.pairs)]).astype(np.float32)
         self.cat = self.vocab.encode(self.pairs)
         self.trip = self.pairs["trip_id"].to_numpy()
         self.pos = self.pairs["origin_seq"].to_numpy()

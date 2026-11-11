@@ -113,9 +113,15 @@ def encode(frames: list[pd.DataFrame], reference: pd.DataFrame) -> list[pd.DataF
 
 
 def train_one(train: pd.DataFrame, valid: pd.DataFrame, refit: pd.DataFrame, loss: str,
-              features: list[str] = FEATURES) -> tuple[lgb.Booster, dict]:
-    params = {**PARAMS, **LOSSES[loss]}
+              features: list[str] = FEATURES, trees: int | None = None, extra: dict | None = None) -> tuple[lgb.Booster, dict]:
+    """Early stopping on (train, valid), then a refit; with `trees` given, only the refit with that many trees."""
+    params = {**PARAMS, **LOSSES[loss], **(extra or {})}
     start = time.perf_counter()
+    if trees is not None:
+        d_refit = lgb.Dataset(refit[features], refit["y"], categorical_feature=CATEGORICAL)
+        model = lgb.train(params, d_refit, trees)
+        return model, {"trees": int(trees), "early_stopping_seconds": 0.0, "refit_seconds": round(time.perf_counter() - start, 1),
+                       "validation_score": None, "params": {k: v for k, v in params.items() if k != "verbosity"}}
     d_train = lgb.Dataset(train[features], train["y"], categorical_feature=CATEGORICAL, free_raw_data=False)
     d_valid = lgb.Dataset(valid[features], valid["y"], reference=d_train)
     first = lgb.train(params, d_train, MAX_TREES, valid_sets=[d_valid],
@@ -169,15 +175,20 @@ def load_sets(fold: Fold, cache: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.D
 def save_predictions(test: pd.DataFrame, predictions: dict, target: str, path: Path, neighbours: bool = False) -> None:
     """Per-pair G1 forecasts for the strata; the interval bounds are the sorted quantiles, as in `score`."""
     name = ("G1" if target == "offset" else "G1-level") + ("+nb" if neighbours else "")
-    q = np.sort(np.column_stack([predictions["q10"], predictions["q50"], predictions["q90"]]), axis=1)
-    frame = test.rename(columns={"dep_delay_k": "dep_delay_s"}).assign(
-        **{f"{name}-mean": predictions["l2"], f"{name}-median": predictions["q50"], f"{name}-q10": q[:, 0], f"{name}-q90": q[:, 2]})
-    save(frame, [f"{name}-mean", f"{name}-median", f"{name}-q10", f"{name}-q90"], path)
+    columns = {f"{name}-mean": predictions["l2"], f"{name}-median": predictions["q50"]}
+    if {"q10", "q90"} <= predictions.keys():
+        q = np.sort(np.column_stack([predictions["q10"], predictions["q50"], predictions["q90"]]), axis=1)
+        columns |= {f"{name}-q10": q[:, 0], f"{name}-q90": q[:, 2]}
+    frame = test.rename(columns={"dep_delay_k": "dep_delay_s"}).assign(**columns)
+    save(frame, list(columns), path)
 
 
 def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspect: bool = False,
-             target: str = "offset", save_dir: Path | None = None, neighbours: bool = False) -> None:
+             target: str = "offset", save_dir: Path | None = None, neighbours: bool = False,
+             trees: dict | None = None, extra: dict | None = None) -> None:
+    """`trees` {(h, loss): n} skips early stopping; `extra` {loss: params} overrides settings per loss."""
     features = FEATURES_NEIGHBOURS if neighbours else FEATURES
+    folder.mkdir(parents=True, exist_ok=True)
     sets = None
     for h in horizons:
         path = folder / f"{fold.test_week.date().isoformat()}_h{h}{'_no-suspect' if drop_suspect else ''}.json"
@@ -198,12 +209,13 @@ def run_fold(fold: Fold, cache: dict, horizons, losses, folder: Path, drop_suspe
         refit_enc, test_enc = encode([refit, test], reference=refit)           # for the final model
         predictions, models = {}, {}
         for loss in losses:
-            model, info = train_one(stop_train, stop_valid, refit_enc, loss, features)
+            model, info = train_one(stop_train, stop_valid, refit_enc, loss, features,
+                                    None if trees is None else trees[(h, loss)], (extra or {}).get(loss))
             predictions[loss] = from_target(model.predict(test_enc[features]), test, target)
             info["importance_gain"] = dict(zip(features, map(float, model.feature_importance("gain"))))
             models[loss] = info
             print(f"  h={h} {loss}: trees {info['trees']}, {info['early_stopping_seconds']} + {info['refit_seconds']} s", flush=True)
-        if save_dir is not None and not drop_suspect and set(LOSSES) <= predictions.keys():
+        if save_dir is not None and not drop_suspect and {"l2", "q50"} <= predictions.keys():
             save_predictions(test, predictions, target, save_dir / f"{fold.test_week.date().isoformat()}_h{h}.parquet", neighbours)
         result = {"test_week": fold.test_week.date().isoformat(), "h": h, "target": target, "neighbours": neighbours,
                   "train_weeks": [w.date().isoformat() for w in fold.train_weeks],

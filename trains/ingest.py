@@ -10,6 +10,9 @@ and are never extracted to disk (about 600 MB each).
 """
 
 import argparse
+import contextlib
+import shutil
+import subprocess
 import time
 import urllib.request
 import zipfile
@@ -64,13 +67,41 @@ def clean_chunk(chunk: pd.DataFrame) -> pd.DataFrame:
     return trains
 
 
+DEFLATE64 = 9  # not readable by zipfile; streamed through 7-Zip instead (used in January 2025)
+
+
+@contextlib.contextmanager
+def open_member(archive: zipfile.ZipFile, name: str):
+    """A CSV member as a stream, without extracting it to disk."""
+    if archive.getinfo(name).compress_type != DEFLATE64:
+        with archive.open(name) as raw:
+            yield raw
+        return
+    seven = shutil.which("7z") or shutil.which("7za")
+    if seven is None:
+        raise RuntimeError(f"{name} uses Deflate64: install 7-Zip to read it")
+    proc = subprocess.Popen([seven, "e", "-so", archive.filename, name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        yield proc.stdout
+    finally:
+        proc.stdout.close()
+        if proc.wait() not in (0, None):
+            raise RuntimeError(f"7-Zip failed on {name}")
+
+
+def is_day(name: str) -> bool:
+    """A daily CSV, not a macOS resource file (__MACOSX/._name, found in November 2024)."""
+    base = name.rsplit("/", 1)[-1]
+    return name.lower().endswith(".csv") and "__MACOSX" not in name and not base.startswith("._")
+
+
 def filter_day(archive: zipfile.ZipFile, name: str, target: Path) -> dict:
     start = time.perf_counter()
     read = kept = 0
     partial = target.with_suffix(".parquet.part")
     writer = pq.ParquetWriter(partial, SCHEMA, compression="zstd")
     try:
-        with archive.open(name) as raw:
+        with open_member(archive, name) as raw:
             reader = pd.read_csv(raw, sep=";", dtype=str, chunksize=CHUNK_ROWS, encoding="utf-8")
             for chunk in reader:
                 read += len(chunk)
@@ -92,7 +123,7 @@ def ingest(month: str, days: int | None = None) -> list[dict]:
     folder.mkdir(parents=True, exist_ok=True)
     report = []
     with zipfile.ZipFile(archive_path) as archive:
-        names = sorted(n for n in archive.namelist() if n.lower().endswith(".csv"))[:days]
+        names = sorted(n for n in archive.namelist() if is_day(n))[:days]
         for name in names:
             target = folder / f"{name[:10]}.parquet"
             if target.exists():
