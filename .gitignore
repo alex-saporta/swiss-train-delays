@@ -4,4 +4,6 @@ __pycache__/
 .pytest_cache/
 data/
 results/
-figures/
+figures/*
+!figures/grid-h3-by-month.png
+!figures/grid-station-map.png
